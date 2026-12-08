@@ -762,6 +762,16 @@ function clientValue(value) {
   return value;
 }
 
+function getProfileHealthStatusMap() {
+  const rows = getSheet(CONFIG.sheetNames.baselineStatus).getDataRange().getDisplayValues().slice(1);
+  const statuses = {};
+  rows.forEach(row => {
+    const carProfileId = String(row[1] || '').replace(/^'/, '').trim().toLowerCase();
+    if (carProfileId) statuses[carProfileId] = String(row[2] || '').trim() || 'Unknown';
+  });
+  return statuses;
+}
+
 function apiSearchRecords(query) {
   try {
     const cleanQuery = String(query || '').trim().toLowerCase();
@@ -776,6 +786,7 @@ function apiSearchRecords(query) {
     locationRows.forEach(r => {
       locationMap[r[0]] = { area: r[4], city: r[3], landmark: r[5] };
     });
+    const healthStatusMap = getProfileHealthStatusMap();
 
     const matches = [];
 
@@ -793,7 +804,8 @@ function apiSearchRecords(query) {
           carProfileId: carId,
           animalName: name,
           animalType: type,
-          area: loc.area || 'Unknown'
+          area: loc.area || 'Unknown',
+          healthStatus: healthStatusMap[carId.toLowerCase()] || 'Unknown'
         });
       }
     });
@@ -821,10 +833,15 @@ function apiDatabaseDiagnostics() {
 function apiListProfiles() {
   try {
     const rows = getAnimalRows();
+    const healthStatusMap = getProfileHealthStatusMap();
     return {
       success: true,
       profiles: rows.filter(row => row[0]).map(row => ({
-        carProfileId: row[0], animalName: row[1], animalType: row[2], area: getProfileArea(row[14] || row[9])
+        carProfileId: row[0],
+        animalName: row[1],
+        animalType: row[2],
+        area: getProfileArea(row[14] || row[9]),
+        healthStatus: healthStatusMap[String(row[0] || '').replace(/^'/, '').trim().toLowerCase()] || 'Unknown'
       }))
     };
   } catch (err) {
@@ -933,56 +950,66 @@ function findEventRowsByProfileId(profileId) {
   return results;
 }
 
-function apiGetSearchStats() {
+function apiGetSearchStats(adminToken) {
   try {
+    requireAdminAccess(adminToken);
     const animalsSheet = getSheet(CONFIG.sheetNames.animals);
     const mediaSheet = getSheet(CONFIG.sheetNames.media);
     const locationsSheet = getSheet(CONFIG.sheetNames.locations);
     const spreadsheet = getSpreadsheet();
+    const normalizeId = value => String(value || '').trim().replace(/^'/, '').toLowerCase();
 
-    const animalsCount = Math.max(0, animalsSheet.getLastRow() - 1);
+    const animalsData = animalsSheet.getDataRange().getDisplayValues();
+    const profileIds = new Set();
+    const profileLocationIds = new Set();
+    for (let i = 1; i < animalsData.length; i++) {
+      const profileId = normalizeId(animalsData[i][0]);
+      if (!profileId) continue;
+      profileIds.add(profileId);
+      const locationId = normalizeId(animalsData[i][14] || animalsData[i][9]);
+      if (locationId) profileLocationIds.add(locationId);
+    }
 
-    const locationsData = locationsSheet.getDataRange().getValues();
+    const locationsData = locationsSheet.getDataRange().getDisplayValues();
     const uniqueAreas = new Set();
     for (let i = 1; i < locationsData.length; i++) {
-      if (locationsData[i][4]) {
-        uniqueAreas.add(String(locationsData[i][4]).trim());
-      }
+      const locationId = normalizeId(locationsData[i][0]);
+      const area = String(locationsData[i][4] || '').trim();
+      if (profileLocationIds.has(locationId) && area) uniqueAreas.add(area.toLowerCase());
     }
 
-    let percentLinked = 0;
-    if (animalsCount > 0) {
-      const mediaData = mediaSheet.getDataRange().getValues();
-      const uniqueMediaProfileIds = new Set();
-      for (let i = 1; i < mediaData.length; i++) {
-        if (mediaData[i][1]) {
-          uniqueMediaProfileIds.add(String(mediaData[i][1]).trim());
-        }
+    const mediaData = mediaSheet.getDataRange().getDisplayValues();
+    const linkedProfileIds = new Set();
+    for (let i = 1; i < mediaData.length; i++) {
+      const profileId = normalizeId(mediaData[i][1]);
+      const mediaType = String(mediaData[i][4] || '').trim().toLowerCase();
+      const hasFile = String(mediaData[i][5] || '').trim() || String(mediaData[i][6] || '').trim();
+      if (profileIds.has(profileId) && mediaType === 'photo' && hasFile) {
+        linkedProfileIds.add(profileId);
       }
-
-      let matchCount = 0;
-      const animalsData = animalsSheet.getDataRange().getValues();
-      for (let i = 1; i < animalsData.length; i++) {
-        if (uniqueMediaProfileIds.has(String(animalsData[i][0]).trim())) {
-          matchCount++;
-        }
-      }
-      percentLinked = Math.round((matchCount / animalsCount) * 100);
     }
+    const percentLinked = profileIds.size
+      ? Math.round((linkedProfileIds.size / profileIds.size) * 100)
+      : 0;
 
-    let eventsCount = 0;
+    const eventIds = new Set();
     getAllEventSheetNames().forEach(sheetName => {
       const sheet = spreadsheet.getSheetByName(sheetName);
       if (sheet) {
-        eventsCount += Math.max(0, sheet.getLastRow() - 1);
+        const eventRows = sheet.getDataRange().getDisplayValues();
+        for (let i = 1; i < eventRows.length; i++) {
+          const eventId = normalizeId(eventRows[i][0]);
+          if (eventId) eventIds.add(eventId);
+        }
       }
     });
 
     return {
       success: true,
-      animalsCount: animalsCount,
-      eventsCount: eventsCount,
+      animalsCount: profileIds.size,
+      eventsCount: eventIds.size,
       areasCount: uniqueAreas.size,
+      profilesWithPhotoEvidence: linkedProfileIds.size,
       percentLinked: percentLinked
     };
   } catch (err) {
@@ -998,6 +1025,7 @@ function apiGetSearchStats() {
  * W3.1 — Dashboard Statistics
  * Returns operational metrics computed live across CAR sheets.
  *
+ * @param {string} adminToken - Authenticated administrator session token.
  * @return {Object} {
  *   success: boolean,
  *   totalProfiles: number,
@@ -1012,16 +1040,25 @@ function apiGetSearchStats() {
  *   recentEvents: Array<Object>
  * }
  */
-function apiGetDashboardStats() {
+function apiGetDashboardStats(adminToken) {
   try {
+    requireAdminAccess(adminToken);
     var ss = getSpreadsheet();
+    var normalizeId = function(value) {
+      return String(value || '').trim().replace(/^'/, '').toLowerCase();
+    };
 
     // 1. Total Profiles & Species Breakdown
     var animalsSheet = getSheet(CONFIG.sheetNames.animals);
     var animalRows   = animalsSheet.getLastRow() > 1 ? animalsSheet.getDataRange().getValues().slice(1) : [];
-    var totalProfiles = animalRows.length;
+    var profileIds = {};
+    var profileCount = 0;
     var speciesBreakdown = { Dog: 0, Cat: 0, Cow: 0, Bird: 0, Other: 0 };
     animalRows.forEach(function(r) {
+      var profileId = normalizeId(r[0]);
+      if (!profileId || profileIds[profileId]) return;
+      profileIds[profileId] = true;
+      profileCount++;
       var sp = String(r[2] || '').trim();
       if (speciesBreakdown.hasOwnProperty(sp)) {
         speciesBreakdown[sp]++;
@@ -1032,23 +1069,25 @@ function apiGetDashboardStats() {
 
     // 2. Events across all Event sheets
     var eventSheets = getAllEventSheetNames();
-    var totalEvents = 0;
-    var vaccinated = 0;
-    var sterilised = 0;
-    var communityReports = 0;
+    var eventIds = {};
+    var vaccinationEventIds = {};
+    var sterilisationEventIds = {};
+    var communityEventIds = {};
     var recentEventRows = [];
 
     eventSheets.forEach(function(sheetName) {
       var sheet = ss.getSheetByName(sheetName);
       if (!sheet || sheet.getLastRow() < 2) return;
       var rows = sheet.getDataRange().getValues().slice(1);
-      totalEvents += rows.length;
       rows.forEach(function(r) {
+        var eventId = normalizeId(r[0]);
+        if (!eventId || eventIds[eventId]) return;
+        eventIds[eventId] = true;
         var evtType = String(r[17] || '').trim().toLowerCase();
-        if (evtType.indexOf('vaccin') !== -1) vaccinated++;
-        if (evtType.indexOf('steril') !== -1) sterilised++;
+        if (evtType.indexOf('vaccin') !== -1) vaccinationEventIds[eventId] = true;
+        if (evtType.indexOf('steril') !== -1) sterilisationEventIds[eventId] = true;
         var src = String(r[25] || '').trim().toLowerCase();
-        if (src.indexOf('community') !== -1) communityReports++;
+        if (src.indexOf('community') !== -1) communityEventIds[eventId] = true;
 
         var tsRaw = r[28] || r[1];
         var tsStr = tsRaw instanceof Date ? tsRaw.toISOString() : (tsRaw ? String(tsRaw) : '');
@@ -1086,8 +1125,8 @@ function apiGetDashboardStats() {
     var underTreatment = 0;
     var latestBaseline = {};
     baselineRows.forEach(function(r) {
-      var carId = String(r[1] || '').replace(/^'/, '').trim().toLowerCase();
-      if (carId) latestBaseline[carId] = String(r[2] || '').trim().toLowerCase();
+      var carId = normalizeId(r[1]);
+      if (carId && profileIds[carId]) latestBaseline[carId] = String(r[2] || '').trim().toLowerCase();
     });
     Object.keys(latestBaseline).forEach(function(k) {
       var status = latestBaseline[k];
@@ -1099,20 +1138,22 @@ function apiGetDashboardStats() {
     // 4. Review Queue — pending UncertainMatches
     var holdSheet  = getSheet(CONFIG.sheetNames.uncertainMatches);
     var holdRows   = holdSheet.getLastRow() > 1 ? holdSheet.getDataRange().getValues().slice(1) : [];
-    var reviewQueue = holdRows.filter(function(r) {
-      return String(r[6] || '').trim() === 'Pending Review';
-    }).length;
+    var pendingHoldIds = {};
+    holdRows.forEach(function(r) {
+      var holdId = normalizeId(r[0]);
+      if (holdId && String(r[6] || '').trim() === 'Pending Review') pendingHoldIds[holdId] = true;
+    });
 
     return {
       success:          true,
-      totalProfiles:    totalProfiles,
-      totalEvents:      totalEvents,
-      vaccinated:       vaccinated,
-      sterilised:       sterilised,
+      totalProfiles:    profileCount,
+      totalEvents:      Object.keys(eventIds).length,
+      vaccinated:       Object.keys(vaccinationEventIds).length,
+      sterilised:       Object.keys(sterilisationEventIds).length,
       healthy:          healthy,
       underTreatment:   underTreatment,
-      communityReports: communityReports,
-      reviewQueue:      reviewQueue,
+      communityReports: Object.keys(communityEventIds).length,
+      reviewQueue:      Object.keys(pendingHoldIds).length,
       speciesBreakdown: speciesBreakdown,
       recentEvents:     recentEvents
     };

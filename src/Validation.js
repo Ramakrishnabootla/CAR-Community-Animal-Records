@@ -55,7 +55,7 @@ function validateContributor(contributor) {
   if (!contributor.mobile || contributor.mobile.trim().length === 0) {
     errors.push('Mobile number is required');
   } else if (!isValidMobile(contributor.mobile)) {
-    errors.push('Mobile number is invalid (must be 10 digits)');
+    errors.push('Mobile number is invalid (must be 10 digits, with an optional country code)');
   }
 
   // Email (optional, but if provided must be valid)
@@ -114,11 +114,13 @@ function validateLocation(location) {
  * @return {boolean} True if valid
  */
 function isValidMobile(mobile) {
-  // Remove spaces, dashes, and + sign
-  const cleaned = String(mobile || '').replace(/[\s\-+]/g, '');
+  const raw = String(mobile || '').trim();
+  const normalized = raw.replace(/[\s-]/g, '');
 
-  // Must be 10 digits (Indian format) or 12 digits with country code
-  return /^[0-9]{10}$/.test(cleaned) || /^[0-9]{12}$/.test(cleaned);
+  // Keep accepting legacy values while requiring the country-code prefix on new international values.
+  return /^[0-9]{10}$/.test(normalized)
+    || /^[0-9]{12}$/.test(normalized)
+    || /^\+[1-9][0-9]{0,2}[0-9]{10}$/.test(normalized);
 }
 
 /**

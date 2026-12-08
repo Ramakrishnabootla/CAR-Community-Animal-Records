@@ -289,6 +289,65 @@
     found_abandoned_datetime: 'datetime-local'
   };
 
+  const phoneCountryCodes = [
+    ['India', '+91'], ['United States', '+1'], ['Canada', '+1'], ['United Kingdom', '+44'],
+    ['Australia', '+61'], ['New Zealand', '+64'], ['United Arab Emirates', '+971'],
+    ['Saudi Arabia', '+966'], ['Qatar', '+974'], ['Kuwait', '+965'], ['Oman', '+968'],
+    ['Bahrain', '+973'], ['Nepal', '+977'], ['Bangladesh', '+880'], ['Sri Lanka', '+94'],
+    ['Pakistan', '+92'], ['Singapore', '+65'], ['Malaysia', '+60'], ['Indonesia', '+62'],
+    ['Thailand', '+66'], ['Philippines', '+63'], ['Japan', '+81'], ['South Korea', '+82'],
+    ['China', '+86'], ['Hong Kong', '+852'], ['South Africa', '+27'], ['Nigeria', '+234'],
+    ['Kenya', '+254'], ['Germany', '+49'], ['France', '+33'], ['Italy', '+39'],
+    ['Spain', '+34'], ['Ireland', '+353'], ['Netherlands', '+31'], ['Brazil', '+55'],
+    ['Mexico', '+52']
+  ];
+
+  function initializePhoneInputs(root) {
+    const scope = root || document;
+    scope.querySelectorAll('.phone-country-code').forEach(select => {
+      const currentCode = select.value || '+91';
+      select.innerHTML = phoneCountryCodes
+        .map(([country, code]) => `<option value="${code}">${country} (${code})</option>`)
+        .join('');
+      select.value = phoneCountryCodes.some(([, code]) => code === currentCode) ? currentCode : '+91';
+    });
+    scope.querySelectorAll('input[type="tel"]').forEach(input => {
+      input.maxLength = 10;
+      input.inputMode = 'numeric';
+      input.pattern = '[0-9]{10}';
+      if (input.dataset.phoneInputReady === 'true') return;
+      input.dataset.phoneInputReady = 'true';
+      input.addEventListener('input', () => {
+        input.value = input.value.replace(/\D/g, '').slice(0, 10);
+      });
+    });
+  }
+
+  function getInternationalPhoneValue(input) {
+    if (!input) return '';
+    const number = input.value.replace(/\D/g, '').slice(0, 10);
+    if (!number) return '';
+    const countryCode = input.closest('.phone-input-group')?.querySelector('.phone-country-code')?.value || '+91';
+    return `${countryCode}${number}`;
+  }
+
+  function setInternationalPhoneInputValue(input, value) {
+    if (!input) return;
+    const digits = String(value || '').replace(/\D/g, '');
+    const countryCodeSelect = input.closest('.phone-input-group')?.querySelector('.phone-country-code');
+    let localNumber = digits;
+    if (digits.length > 10) {
+      const matchingCode = phoneCountryCodes
+        .map(([, code]) => code.slice(1))
+        .sort((a, b) => b.length - a.length)
+        .find(code => digits.startsWith(code) && digits.length - code.length === 10);
+      if (matchingCode && countryCodeSelect) countryCodeSelect.value = `+${matchingCode}`;
+      if (matchingCode) localNumber = digits.slice(matchingCode.length);
+      else if (digits.length === 12) localNumber = digits.slice(-10);
+    }
+    input.value = localNumber.slice(0, 10);
+  }
+
   function renderDetailedEventField(kind, field) {
     if (['animal_type', 'animal_name', 'car_profile_id', 'area_locality', 'nearest_landmark', 'google_location_pin', 'vaccinated', 'sterilized', 'identification_marks', 'identification_marks_other_details', 'identification_other_details'].includes(field[0])) return '';
     const slug = kind.toLowerCase().replace(/[^a-z0-9]+/g, '-');
@@ -307,6 +366,9 @@
     }
     if (type === 'textarea') {
       return `<div class="form-group${wrapperClass}" data-detail-field="${field[0]}" style="${conditional ? 'display:none;' : ''}"><label>${label}</label><textarea name="${name}" rows="3"></textarea></div>`;
+    }
+    if (type === 'tel') {
+      return `<div class="form-group${wrapperClass}" data-detail-field="${field[0]}" style="${conditional ? 'display:none;' : ''}"><label>${label}</label><div class="phone-input-group"><select class="phone-country-code" aria-label="Country calling code"><option value="+91" selected>India (+91)</option></select><input type="tel" name="${name}" inputmode="numeric" maxlength="10" pattern="[0-9]{10}"></div></div>`;
     }
     return `<div class="form-group${wrapperClass}" data-detail-field="${field[0]}" style="${conditional ? 'display:none;' : ''}"><label>${label}</label><input type="${type}" name="${name}"></div>`;
   }
@@ -396,20 +458,22 @@
           <div class="form-group"><label>Additional details</label><textarea name="genericAdditional-${slug}" rows="3"></textarea></div>
         </div>`);
     });
+    initializePhoneInputs(panels);
     updateConditionalDetailFields();
     applyEventDateConstraints(document.getElementById('eventForm'));
   }
 
   function updateAdminNavigation() {
-    const loginButton = document.getElementById('adminLoginButton');
     const sessionNav = document.getElementById('adminSessionNav');
-    if (loginButton) loginButton.style.display = isAdmin ? 'none' : 'inline-block';
-    if (sessionNav) sessionNav.style.display = isAdmin ? 'inline-flex' : 'none';
+    if (sessionNav) sessionNav.hidden = !isAdmin;
+    const adminLinks = document.querySelectorAll('.admin-nav-link');
+    adminLinks.forEach(link => {
+      link.setAttribute('aria-label', isAdmin ? 'Open admin workspace' : 'Open admin workspace sign in');
+    });
   }
 
-  function scrollMainNavigation(direction) {
-    const navLinks = document.getElementById('navLinks');
-    if (navLinks) navLinks.scrollBy({ left: direction * 180, behavior: 'smooth' });
+  function openAdminWorkspace() {
+    showPage(isAdmin ? 'admin' : 'admin-login');
   }
 
   function logoutAdmin() {
@@ -445,9 +509,61 @@
   // --- 1. Page Navigation --------------------------------------------------------
   let previousPage = 'home';
   let currentPage = 'home';
+  let activeNavigationPage = 'home';
+  let cachedProfiles = [];
+  let quickUpdateOpener = null;
+  let quickUpdateSubmitting = false;
+  let quickUpdateRequestId = 0;
+  let quickUpdateStatusRequestId = 0;
+  let quickUpdateSelectedFiles = [];
+  let searchRequestId = 0;
+
+  function setMobileHomeView(view) {
+    const homePage = document.getElementById('page-home');
+    if (!homePage || !['overview', 'actions'].includes(view)) return;
+    homePage.dataset.mobileHomeView = view;
+    syncMobileHomePresentation();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function navigateMobileHome() {
+    if (!document.documentElement.classList.contains('mobile-device')) {
+      showPage('home');
+      return;
+    }
+    if (!document.getElementById('page-home')?.classList.contains('active')) showPage('home');
+    setMobileHomeView('overview');
+  }
+
+  function syncMobileHomePresentation() {
+    const isMobileHomeOverview = document.documentElement.classList.contains('mobile-device')
+      && document.getElementById('page-home')?.classList.contains('active')
+      && document.getElementById('page-home')?.dataset.mobileHomeView === 'overview';
+    document.documentElement.classList.toggle('mobile-home-overview', Boolean(isMobileHomeOverview));
+  }
 
   function showPage(pageName) {
+    const isMobile = document.documentElement.classList.contains('mobile-device');
+    document.body.classList.toggle('mobile-create-open', isMobile && pageName === 'create');
+    const isMobileCreateWizard = isMobile && pageName === 'create'
+      && !(activeRegistryEdit && activeRegistryEdit.type === 'animal');
+    document.body.classList.toggle('mobile-create-wizard-active', isMobileCreateWizard);
+    if (isMobileCreateWizard) {
+      initializeMobileCreateWizard();
+      if (pageName !== currentPage) restartMobileCreateWizard();
+    } else if (isMobile && pageName === 'create') {
+      deactivateMobileCreateWizard();
+    }
     if (pageName === 'admin' && !isAdmin) pageName = 'admin-login';
+    if (pageName === 'dashboard' && !isAdmin) pageName = 'admin-login';
+    if (pageName === 'home' && document.documentElement.classList.contains('mobile-device')) {
+      const homePage = document.getElementById('page-home');
+      if (homePage) homePage.dataset.mobileHomeView = 'overview';
+    }
+    if (document.documentElement.classList.contains('mobile-device')) {
+      if (pageName === 'create') activeNavigationPage = 'create';
+      if (pageName === 'event') activeNavigationPage = 'update';
+    }
     if (pageName !== currentPage) {
       previousPage = currentPage;
       currentPage = pageName;
@@ -458,10 +574,23 @@
     const targetPage = document.getElementById(`page-${pageName}`);
     if (targetPage) {
       targetPage.classList.add('active');
+      const navigationPageByView = {
+        home: 'home',
+        search: 'search',
+        profile: 'recent',
+        'admin-login': 'workspace',
+        admin: 'workspace'
+      };
+      if (navigationPageByView[pageName]) activeNavigationPage = navigationPageByView[pageName];
+      document.querySelectorAll('.nav-links [data-page], .bottom-nav [data-page]').forEach(button => {
+        const isActive = button.dataset.page === activeNavigationPage;
+        button.classList.toggle('active', isActive);
+        if (isActive) button.setAttribute('aria-current', 'page');
+        else button.removeAttribute('aria-current');
+      });
       window.scrollTo({ top: 0, behavior: 'smooth' });
 
       if (pageName === 'search') {
-        loadSearchStats();
         loadProfiles();
       } else if (pageName === 'admin') {
         loadAdminPendingRecords();
@@ -476,10 +605,502 @@
         loadGallery();
       }
     }
+    syncMobileHomePresentation();
+  }
+
+  function initMobileChoiceGroups() {
+    if (!document.documentElement.classList.contains('mobile-device')) return;
+
+    const controls = [
+      { key: 'sbcAnimalType', selector: '#sbcAnimalType' },
+      { key: 'sbcSex', selector: '#sbcSex' },
+      { key: 'sbcVaccinatedRabies', selector: '#sbcVaccinatedRabies' },
+      { key: 'sbcSterilized', selector: '#sbcSterilized' },
+      { key: 'profileAnimalType', selector: 'select[name="animalType"]' },
+      { key: 'profileSex', selector: 'select[name="sex"]' },
+      { key: 'profileBehavior', selector: 'select[name="behavior"]' },
+      { key: 'profileCaregiverAnswer', selector: 'select[name="caregiverAnswer"]' },
+      { key: 'profileVaccinatedRabies', selector: 'select[name="vaccinatedRabies"]' },
+      { key: 'profileSterilized', selector: 'select[name="sterilisationStatus"]' }
+    ];
+
+    controls.forEach(({ key, selector }) => {
+      const select = document.querySelector(selector);
+      const group = document.querySelector(`[data-mobile-choice="${key}"]`);
+      if (!select || !group) return;
+
+      select.dataset.required = String(select.required);
+      select.classList.add('mobile-choice-source');
+      select.tabIndex = -1;
+      select.removeAttribute('required');
+      group.replaceChildren();
+
+      Array.from(select.options).filter(option => option.value).forEach((option, index) => {
+        const label = document.createElement('label');
+        const input = document.createElement('input');
+        const text = document.createElement('span');
+        input.type = 'radio';
+        input.name = `mobile-choice-${key}`;
+        input.value = option.value;
+        input.required = select.dataset.required === 'true';
+        input.checked = option.value === select.value;
+        text.textContent = option.text.trim().toLowerCase() === 'unknown'
+          || option.text.trim().toLowerCase() === "don't know"
+          ? "Don't know"
+          : option.text.trim();
+        label.append(input, text);
+        group.append(label);
+        input.addEventListener('change', () => {
+          select.value = input.value;
+          select.dispatchEvent(new Event('change', { bubbles: true }));
+          syncMobileChoiceGroup(select, group);
+        });
+      });
+
+      select.addEventListener('change', () => syncMobileChoiceGroup(select, group));
+      syncMobileChoiceGroup(select, group);
+    });
+
+    document.addEventListener('reset', () => {
+      window.setTimeout(syncMobileChoiceGroups, 0);
+    }, true);
+  }
+
+  function syncMobileChoiceGroup(select, group) {
+    group.querySelectorAll('input[type="radio"]').forEach(input => {
+      input.checked = input.value === select.value;
+      input.closest('label')?.classList.toggle('is-selected', input.checked);
+    });
+  }
+
+  function syncMobileChoiceGroups() {
+    document.querySelectorAll('[data-mobile-choice]').forEach(group => {
+      const control = group.dataset.mobileChoice;
+      const selector = {
+        profileAnimalType: 'select[name="animalType"]',
+        profileSex: 'select[name="sex"]',
+        profileBehavior: 'select[name="behavior"]',
+        profileCaregiverAnswer: 'select[name="caregiverAnswer"]',
+        profileVaccinatedRabies: 'select[name="vaccinatedRabies"]',
+        profileSterilized: 'select[name="sterilisationStatus"]'
+      }[control] || `#${control}`;
+      const select = document.querySelector(selector);
+      if (select) syncMobileChoiceGroup(select, group);
+    });
+  }
+
+  function focusMobileChoiceGroup(key) {
+    const group = document.querySelector(`[data-mobile-choice="${key}"]`);
+    const choice = group?.querySelector('input[type="radio"]');
+    if (choice) choice.focus();
+  }
+
+  let mobileCreateWizardStage = 1;
+  let mobileCreateWizardInitialized = false;
+  let mobileCreateDuplicateCheckComplete = false;
+
+  const mobileCreateFieldSteps = {
+    mediaUpload: 1,
+    animalType: 2,
+    sex: 2,
+    animalName: 3,
+    age: 3,
+    breedType: 3,
+    nativeDogType: 3,
+    breedOtherDetails: 3,
+    area: 4,
+    usualLocationType: 4,
+    state: 4,
+    city: 4,
+    seenRegularly: 4,
+    landmark: 4,
+    gpsLocation: 4,
+    gpsLatitude: 4,
+    gpsLongitude: 4,
+    gpsCapturedMethod: 4,
+    healthStatus: 5,
+    behavior: 5,
+    identificationMarks: 5,
+    identificationOtherDetails: 5,
+    additionalDetails: 5,
+    vaccinatedRabies: 6,
+    abcStatus: 6,
+    abcOutcome: 6,
+    sterilisationStatus: 6,
+    caregiverAnswer: 7,
+    caregiverType: 7,
+    caregiverOtherDetails: 7,
+    careProvided: 7,
+    careOtherDetails: 7,
+    contributorName: 8,
+    contributorMobile: 8,
+    contributorEmail: 8
+  };
+
+  function initializeMobileCreateWizard() {
+    if (!document.documentElement.classList.contains('mobile-device')) return;
+    const form = document.getElementById('profileForm');
+    const formSection = document.getElementById('fullProfileFormSection');
+    if (!form || !formSection) return;
+
+    form.noValidate = true;
+    formSection.style.display = 'block';
+    form.querySelectorAll('.form-group').forEach(group => {
+      const keys = Array.from(group.querySelectorAll('input, select, textarea'))
+        .map(field => field.name || field.id)
+        .filter(Boolean);
+      const step = keys.map(key => mobileCreateFieldSteps[key]).find(Boolean);
+      if (step) group.dataset.mobileCreateStep = String(step);
+    });
+
+    mobileCreateWizardInitialized = true;
+    updateMobileCreateStage(mobileCreateWizardStage);
+  }
+
+  function restartMobileCreateWizard() {
+    mobileCreateWizardStage = 1;
+    mobileCreateDuplicateCheckComplete = false;
+    document.body.classList.remove('mobile-create-complete');
+    const sbc = document.querySelector('#page-create .sbc-container');
+    const results = document.getElementById('searchBeforeCreateResults');
+    const matchBack = document.getElementById('mobileCreateMatchBack');
+    if (results) {
+      results.innerHTML = '';
+      results.style.display = 'none';
+    }
+    if (matchBack) matchBack.hidden = true;
+    sbc?.classList.remove('mobile-match-visible');
+    document.body.classList.remove('mobile-create-match-open');
+    const formSection = document.getElementById('fullProfileFormSection');
+    if (formSection) formSection.style.display = 'block';
+    updateMobileCreateStage(1);
+  }
+
+  function deactivateMobileCreateWizard() {
+    if (!mobileCreateWizardInitialized) return;
+    document.body.classList.remove('mobile-create-match-open');
+    document.body.classList.remove('mobile-create-complete');
+    const form = document.getElementById('profileForm');
+    if (!form) return;
+
+    form.noValidate = false;
+    form.querySelectorAll('.form-group[data-mobile-create-step]').forEach(group => {
+      delete group.dataset.mobileCreateStep;
+      group.hidden = false;
+    });
+    form.querySelectorAll('.form-section').forEach(section => { section.hidden = false; });
+    const stepActions = document.getElementById('mobileCreateStepActions');
+    const review = document.getElementById('mobileCreateReview');
+    const formActions = form.querySelector('.form-actions');
+    if (stepActions) stepActions.hidden = true;
+    if (review) review.hidden = true;
+    if (formActions) formActions.hidden = false;
+  }
+
+  function updateMobileCreateStage(stage) {
+    const form = document.getElementById('profileForm');
+    const review = document.getElementById('mobileCreateReview');
+    const stepActions = document.getElementById('mobileCreateStepActions');
+    const formActions = form?.querySelector('.form-actions');
+    const headerTitle = document.getElementById('mobileCreateWizardTitle');
+    const progress = document.querySelector('.mobile-create-progress');
+    const progressTrack = document.querySelector('.mobile-create-progress-track');
+    const progressFill = document.getElementById('mobileCreateProgressFill');
+    const stepLabel = document.getElementById('mobileCreateStepLabel');
+    if (!form) return;
+
+    mobileCreateWizardStage = stage;
+    const isReview = stage === 9;
+    const isProfileStep = stage >= 1 && stage <= 8;
+    form.querySelectorAll('.form-group[data-mobile-create-step]').forEach(group => {
+      group.hidden = !isProfileStep || Number(group.dataset.mobileCreateStep) !== stage;
+    });
+    form.querySelectorAll('.form-section').forEach(section => {
+      const groups = Array.from(section.querySelectorAll('.form-group[data-mobile-create-step]'));
+      section.hidden = groups.length > 0 && !groups.some(group => !group.hidden);
+    });
+    if (review) review.hidden = !isReview;
+    if (stepActions) stepActions.hidden = !isProfileStep;
+    if (formActions) formActions.hidden = !(mobileCreateDuplicateCheckComplete && stage === 9);
+
+    const titles = [
+      'Create – Add a new animal',
+      'Create – Add a new animal',
+      'Create – Add a new animal',
+      'Create – Add a new animal',
+      'Create – Add a new animal',
+      'Create – Add a new animal',
+      'Create – Add a new animal',
+      'Add record – Your details',
+      'Review & check'
+    ];
+    if (headerTitle) headerTitle.textContent = titles[stage - 1] || titles[0];
+    if (progress) progress.hidden = stage > 7;
+    if (stepLabel && stage <= 7) stepLabel.textContent = `${stage} of 7`;
+    if (progressTrack && stage <= 7) progressTrack.setAttribute('aria-valuenow', String(stage));
+    if (progressFill && stage <= 7) progressFill.style.width = `${(stage / 7) * 100}%`;
+    if (isReview) renderMobileCreateReview();
+  }
+
+  function setMobileCreateStage(stage) {
+    if (Number.isInteger(stage) && stage >= 1 && stage <= 9) updateMobileCreateStage(stage);
+  }
+
+  function validateMobileCreateStage(stage) {
+    const form = document.getElementById('profileForm');
+    const groups = form?.querySelectorAll(`.form-group[data-mobile-create-step="${stage}"]`) || [];
+    for (const group of groups) {
+      if (group.closest('.conditional-field')?.style.display === 'none') continue;
+      const requiredChoices = group.querySelectorAll('.mobile-option-group input[type="radio"][required]');
+      if (requiredChoices.length && !Array.from(requiredChoices).some(choice => choice.checked)) {
+        requiredChoices[0].focus();
+        return false;
+      }
+      for (const field of group.querySelectorAll('input[required], select[required], textarea[required]')) {
+        if (field.type === 'hidden' || field.classList.contains('mobile-choice-source')) continue;
+        if (!field.checkValidity()) {
+          field.reportValidity();
+          return false;
+        }
+      }
+    }
+
+    if (stage === 4) {
+      const gps = form?.elements.namedItem('gpsLocation');
+      if (!gps?.value.trim()) {
+        alert('GPS Location is mandatory. Please capture or enter coordinates.');
+        gps?.focus();
+        return false;
+      }
+    }
+    if (stage === 8) {
+      const contributorName = form?.elements.namedItem('contributorName');
+      if (!contributorName?.value.trim() || contributorName.value.trim().length < 2) {
+        alert('Please enter your name (minimum 2 characters).');
+        contributorName?.focus();
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function validateMobileCreateWizard() {
+    for (let stage = 1; stage <= 8; stage += 1) {
+      if (!validateMobileCreateStage(stage)) {
+        updateMobileCreateStage(stage);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function nextMobileCreateStep() {
+    if (!validateMobileCreateStage(mobileCreateWizardStage)) return;
+    if (mobileCreateWizardStage === 8) updateMobileCreateStage(9);
+    else updateMobileCreateStage(mobileCreateWizardStage + 1);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function backMobileCreateStep() {
+    if (mobileCreateWizardStage === 1) {
+      showPage('home');
+      return;
+    }
+    updateMobileCreateStage(mobileCreateWizardStage - 1);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function handleMobileCreateHeaderBack() {
+    if (mobileCreateWizardStage === 1) showPage('home');
+    else backMobileCreateStep();
+  }
+
+  function renderMobileCreateReview() {
+    const form = document.getElementById('profileForm');
+    const summary = document.getElementById('mobileCreateReviewSummary');
+    if (!form || !summary) return;
+    summary.replaceChildren();
+
+    form.querySelectorAll('.form-group[data-mobile-create-step]').forEach(group => {
+      const label = group.querySelector(':scope > label')?.textContent?.trim();
+      const field = group.querySelector('input:not([type="hidden"]), select, textarea');
+      if (!label || !field || field.type === 'file') return;
+      const value = field.tagName === 'SELECT'
+        ? field.options[field.selectedIndex]?.text?.trim()
+        : field.value.trim();
+      if (!value || value === '-- Select --') return;
+
+      const row = document.createElement('div');
+      const name = document.createElement('strong');
+      const detail = document.createElement('span');
+      name.textContent = label;
+      detail.textContent = value;
+      row.append(name, detail);
+      summary.append(row);
+    });
+
+    const files = uploadedFiles.map(file => file.filename).filter(Boolean);
+    if (files.length) {
+      const row = document.createElement('div');
+      const name = document.createElement('strong');
+      const detail = document.createElement('span');
+      name.textContent = 'Photos / documents';
+      detail.textContent = files.join(', ');
+      row.append(name, detail);
+      summary.append(row);
+    }
+  }
+
+  function setMobileMatchValue(id, value) {
+    const element = document.getElementById(id);
+    if (!element || value === null || value === undefined) return;
+    let nextValue = String(value);
+    if (element.tagName === 'SELECT' && !Array.from(element.options).some(option => option.value === nextValue)) {
+      const fallback = Array.from(element.options).find(option => option.value === '')
+        || Array.from(element.options).find(option => /^(unknown|don't know)$/i.test(option.value));
+      if (!fallback) return;
+      nextValue = fallback.value;
+    }
+    element.value = nextValue;
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  function checkMobileCreateDuplicates() {
+    if (!validateMobileCreateWizard()) return;
+    mobileCreateDuplicateCheckComplete = false;
+    const form = document.getElementById('profileForm');
+    const sbc = document.querySelector('#page-create .sbc-container');
+    const value = name => form.elements.namedItem(name)?.value || '';
+    const markDetails = value('identificationMarks');
+
+    setMobileMatchValue('sbcContributorName', value('contributorName'));
+    setMobileMatchValue('sbcContributorMobile', value('contributorMobile'));
+    setMobileMatchValue('sbcContributorEmail', value('contributorEmail'));
+    setMobileMatchValue('sbcAnimalType', value('animalType'));
+    setMobileMatchValue('sbcAnimalName', value('animalName'));
+    setMobileMatchValue('sbcSex', value('sex'));
+    setMobileMatchValue('sbcAge', value('age'));
+    setMobileMatchValue('sbcBreedType', value('breedType'));
+    setMobileMatchValue('sbcNativeDogType', value('nativeDogType'));
+    setMobileMatchValue('sbcCaregiverAnswer', value('caregiverAnswer'));
+    setMobileMatchValue('sbcCaregiverType', value('caregiverType'));
+    setMobileMatchValue('sbcHealthStatus', value('healthStatus'));
+    setMobileMatchValue('sbcVaccinatedRabies', value('vaccinatedRabies'));
+    setMobileMatchValue('sbcSterilized', value('sterilisationStatus'));
+    setMobileMatchValue('sbcBehavior', value('behavior'));
+    setMobileMatchValue('sbcIdentificationMarks', markDetails);
+    setMobileMatchValue('sbcArea', value('area'));
+    setMobileMatchValue('sbcSeenRegularly', value('seenRegularly'));
+    setMobileMatchValue('sbcLandmark', value('landmark'));
+    setMobileMatchValue('sbcGpsCoordinates', value('gpsLocation'));
+    sbcUploadedFiles = [...uploadedFiles];
+    syncMobileChoiceGroups();
+
+    const formSection = document.getElementById('fullProfileFormSection');
+    const results = document.getElementById('searchBeforeCreateResults');
+    if (formSection) formSection.style.display = 'none';
+    if (results) {
+      results.innerHTML = '';
+      results.style.display = 'none';
+    }
+    sbc?.classList.add('mobile-match-visible');
+    const matchBack = document.getElementById('mobileCreateMatchBack');
+    if (matchBack) matchBack.hidden = false;
+    document.body.classList.add('mobile-create-match-open');
+    handleSearchBeforeCreate();
+  }
+
+  function returnToMobileCreateReview() {
+    const sbc = document.querySelector('#page-create .sbc-container');
+    const results = document.getElementById('searchBeforeCreateResults');
+    const matchBack = document.getElementById('mobileCreateMatchBack');
+    if (results) results.style.display = 'none';
+    if (matchBack) matchBack.hidden = true;
+    sbc?.classList.remove('mobile-match-visible');
+    document.body.classList.remove('mobile-create-match-open');
+    const formSection = document.getElementById('fullProfileFormSection');
+    if (formSection) formSection.style.display = 'block';
+    updateMobileCreateStage(9);
+  }
+
+  function closeMobileCreateMatchPanel() {
+    const sbc = document.querySelector('#page-create .sbc-container');
+    const matchBack = document.getElementById('mobileCreateMatchBack');
+    if (matchBack) matchBack.hidden = true;
+    sbc?.classList.remove('mobile-match-visible');
+    document.body.classList.remove('mobile-create-match-open');
+  }
+
+  function showMobileCreateSuccessState() {
+    if (document.body.classList.contains('mobile-create-wizard-active')) {
+      document.body.classList.add('mobile-create-complete');
+    }
+    closeMobileCreateMatchPanel();
+  }
+
+  function openRecentRecord() {
+    const recentId = getRecentRecordIds()[0];
+    showPage('search');
+    activeNavigationPage = 'recent';
+    document.querySelectorAll('.nav-links [data-page], .bottom-nav [data-page]').forEach(button => {
+      const isActive = button.dataset.page === activeNavigationPage;
+      button.classList.toggle('active', isActive);
+      if (isActive) button.setAttribute('aria-current', 'page');
+      else button.removeAttribute('aria-current');
+    });
+    const section = document.getElementById('recentRecordsSection');
+    section?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (!recentId) {
+      document.getElementById('recentProfiles').innerHTML =
+        '<p class="info-text">No recent records on this browser yet. Find an animal below to get started.</p>';
+    }
+  }
+
+  function openFindRecords() {
+    activeNavigationPage = 'search';
+    showPage('search');
+    const searchInput = document.getElementById('searchInput');
+    searchInput?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    searchInput?.focus({ preventScroll: true });
+  }
+
+  function startUpdateFromHome() {
+    if (document.documentElement.classList.contains('mobile-device')) {
+      showPage('search');
+      activeNavigationPage = 'update';
+      document.querySelectorAll('.nav-links [data-page], .bottom-nav [data-page]').forEach(button => {
+        const isActive = button.dataset.page === activeNavigationPage;
+        button.classList.toggle('active', isActive);
+        if (isActive) button.setAttribute('aria-current', 'page');
+        else button.removeAttribute('aria-current');
+      });
+      clearRecordSearch();
+      return;
+    }
+
+    const recentId = getRecentRecordIds()[0];
+    const normalizeId = id => String(id || '').trim().replace(/^'/, '').toLowerCase();
+    const recentProfile = cachedProfiles.find(profile => normalizeId(profile.carProfileId) === normalizeId(recentId));
+    if (!recentProfile) {
+      showPage('search');
+      document.getElementById('searchInput')?.focus();
+      return;
+    }
+    openQuickUpdate(
+      encodeEditValue(recentProfile.carProfileId || ''),
+      encodeEditValue(recentProfile.animalName || 'Unnamed animal'),
+      encodeEditValue(recentProfile.animalType || 'Animal'),
+      encodeEditValue(recentProfile.area || 'Unknown area'),
+      document.activeElement
+    );
   }
 
   function goBackFromProfile() {
     showPage(previousPage && previousPage !== 'profile' ? previousPage : 'gallery');
+  }
+
+  function goBackFromEvent() {
+    showPage(previousPage === 'gallery' ? 'gallery' : 'profile');
   }
 
   // --- 2. Geolocation Helpers (Mandatory GPS across all forms) -------------------
@@ -615,19 +1236,19 @@
       document.getElementById('sbcContributorName')?.focus();
       return;
     }
-    if (!mobile || !/^[0-9]{10}$|^[0-9]{12}$/.test(mobile.replace(/[\s\-+]/g, ''))) {
+    if (!mobile || !/^[0-9]{10}$/.test(mobile)) {
       alert('Please enter a valid 10-digit mobile number.');
       document.getElementById('sbcContributorMobile')?.focus();
       return;
     }
     if (!animalType) {
       alert('Please select Animal Type.');
-      document.getElementById('sbcAnimalType')?.focus();
+      focusMobileChoiceGroup('sbcAnimalType');
       return;
     }
     if (!sex) {
       alert('Please select Gender / Sex.');
-      document.getElementById('sbcSex')?.focus();
+      focusMobileChoiceGroup('sbcSex');
       return;
     }
     if (!age) {
@@ -750,14 +1371,19 @@
   }
 
   function autoFillProfileFormFromSbc() {
+    const preserveMobileWizardValues = document.body.classList.contains('mobile-create-wizard-active');
     const setVal = (name, val) => {
       if (!val) return;
       const el = document.querySelector(`[name="${name}"]`);
+      if (preserveMobileWizardValues && el && el.value) return;
       if (el) el.value = val;
     };
 
     setVal('contributorName', document.getElementById('sbcContributorName')?.value);
     setVal('contributorMobile', document.getElementById('sbcContributorMobile')?.value);
+    const sbcCountryCode = document.getElementById('sbcContributorMobile')?.closest('.phone-input-group')?.querySelector('.phone-country-code')?.value;
+    const profileCountryCode = document.querySelector('[name="contributorMobile"]')?.closest('.phone-input-group')?.querySelector('.phone-country-code');
+    if (sbcCountryCode && profileCountryCode) profileCountryCode.value = sbcCountryCode;
     setVal('contributorEmail', document.getElementById('sbcContributorEmail')?.value);
 
     setVal('animalType', document.getElementById('sbcAnimalType')?.value);
@@ -795,6 +1421,7 @@
     if (sbcUploadedFiles && sbcUploadedFiles.length > 0) {
       uploadedFiles = [...sbcUploadedFiles];
     }
+    syncMobileChoiceGroups();
   }
 
   function openAddEventForm(carProfileId) {
@@ -810,20 +1437,50 @@
     updateSterilizationEventAvailability();
     if (!cleanId) return;
 
+    loadAnimalSterilizationStatus(cleanId, status => {
+      if (document.getElementById('eventCarProfileId')?.value !== cleanId) return;
+      eventSterilizationStatusChecked = status.checked;
+      eventSterilizationStatusError = status.error;
+      eventAnimalSterilized = status.sterilized;
+      updateSterilizationEventAvailability();
+    });
+  }
+
+  function loadAnimalSterilizationStatus(profileId, onComplete) {
     google.script.run
       .withSuccessHandler(result => {
-        if (document.getElementById('eventCarProfileId')?.value !== cleanId) return;
-        eventSterilizationStatusChecked = Boolean(result && result.success);
-        eventSterilizationStatusError = !eventSterilizationStatusChecked;
-        eventAnimalSterilized = Boolean(result && result.sterilized);
-        updateSterilizationEventAvailability();
+        onComplete({
+          checked: Boolean(result && result.success),
+          error: !result || !result.success,
+          sterilized: Boolean(result && result.success && result.sterilized)
+        });
       })
-      .withFailureHandler(() => {
-        if (document.getElementById('eventCarProfileId')?.value !== cleanId) return;
-        eventSterilizationStatusError = true;
-        updateSterilizationEventAvailability();
-      })
-      .apiGetAnimalEventStatus(cleanId);
+      .withFailureHandler(() => onComplete({ checked: false, error: true, sterilized: false }))
+      .apiGetAnimalEventStatus(profileId);
+  }
+
+  function updateQuickUpdateSterilizationAvailability(status) {
+    const choice = document.querySelector('#quickUpdateChoices .quick-update-choice[data-event-type="Sterilization"]');
+    if (!choice) return;
+
+    const unavailable = !status.checked || status.sterilized;
+    choice.disabled = unavailable;
+    choice.title = status.sterilized
+      ? 'This animal is already marked as sterilized.'
+      : (!status.checked ? 'Verify this animal\'s sterilization status before adding this event.' : '');
+
+    const feedback = document.getElementById('quickUpdateFeedback');
+    if (!feedback) return;
+    if (status.sterilized) {
+      feedback.classList.remove('is-error');
+      feedback.textContent = 'This animal is already marked as sterilized. Sterilization updates are unavailable.';
+    } else if (!status.checked && status.error) {
+      feedback.classList.add('is-error');
+      feedback.textContent = 'Unable to verify this animal\'s sterilization status. Sterilization updates are disabled until it can be checked.';
+    } else {
+      feedback.classList.remove('is-error');
+      feedback.textContent = '';
+    }
   }
 
   function updateSterilizationEventAvailability(forceEnable = false) {
@@ -856,10 +1513,17 @@
     const fullFormSection = document.getElementById('fullProfileFormSection');
     if (fullFormSection) {
       fullFormSection.style.display = 'block';
-      fullFormSection.scrollIntoView({ behavior: 'smooth' });
     }
     const resultsContainer = document.getElementById('searchBeforeCreateResults');
     if (resultsContainer) resultsContainer.style.display = 'none';
+    if (document.body.classList.contains('mobile-create-wizard-active')) {
+      mobileCreateDuplicateCheckComplete = true;
+      closeMobileCreateMatchPanel();
+      updateMobileCreateStage(9);
+      fullFormSection?.scrollIntoView({ behavior: 'smooth' });
+      return;
+    }
+    fullFormSection?.scrollIntoView({ behavior: 'smooth' });
   }
 
   function selectNotSure(matchedCarProfileId, matchScore) {
@@ -902,6 +1566,7 @@
           }
           const resultsContainer = document.getElementById('searchBeforeCreateResults');
           if (resultsContainer) resultsContainer.style.display = 'none';
+          showMobileCreateSuccessState();
         } else {
           alert('Error: ' + ((res && res.error) || 'Failed to submit hold.'));
         }
@@ -1014,7 +1679,11 @@
     };
 
     const contributorName = getVal('[name="contributorName"]') || getById('sbcContributorName', '');
-    const contributorMobile = getVal('[name="contributorMobile"]') || getById('sbcContributorMobile', '');
+    const profileMobileInput = document.querySelector('[name="contributorMobile"]');
+    const sbcMobileInput = document.getElementById('sbcContributorMobile');
+    const contributorMobile = profileMobileInput?.value
+      ? getInternationalPhoneValue(profileMobileInput)
+      : getInternationalPhoneValue(sbcMobileInput);
     const contributorEmail = getVal('[name="contributorEmail"]') || getById('sbcContributorEmail', '');
 
     const animalType = getVal('[name="animalType"]') || getById('sbcAnimalType', 'Dog');
@@ -1149,6 +1818,7 @@
           if (fullFormSection) fullFormSection.style.display = 'none';
           const resultsContainer = document.getElementById('searchBeforeCreateResults');
           if (resultsContainer) resultsContainer.style.display = 'none';
+          showMobileCreateSuccessState();
 
           uploadedFiles = [];
           sbcUploadedFiles = [];
@@ -1204,7 +1874,7 @@
 
     // Toggle panel visibility and dynamically enable/disable inputs
     // (Disabled inputs are excluded from HTML5 browser validation, preventing "element not focusable" errors)
-    document.querySelectorAll('.event-detail-panel').forEach(panel => {
+    document.querySelectorAll('#eventForm .event-detail-panel').forEach(panel => {
       const isActive = panel.dataset.eventPanel === kind;
       panel.style.display = isActive ? 'block' : 'none';
       panel.querySelectorAll('input, select, textarea').forEach(input => {
@@ -1385,7 +2055,7 @@
         if (input.type === 'checkbox') {
           if (input.checked) formFields[key] = [formFields[key], input.value].filter(Boolean).join(', ');
         } else if (input.value) {
-          formFields[key] = input.value.trim();
+          formFields[key] = input.type === 'tel' ? getInternationalPhoneValue(input) : input.value.trim();
         }
       });
       const detailDate = detailValue('date_reported');
@@ -1547,36 +2217,525 @@
   }
 
   // --- 8. Search & Profile Display (with Event Media Linkage W2.3) -------------
+  function submitGlobalSearch(event) {
+    if (event) event.preventDefault();
+    const query = document.getElementById('homeSearchInput')?.value?.trim() || '';
+    showPage('search');
+    const searchInput = document.getElementById('searchInput');
+    if (searchInput) searchInput.value = query;
+    if (query) handleSearch();
+    else searchInput?.focus();
+  }
+
+  function renderRecordCard(profile, isRecent) {
+    const profileId = String(profile.carProfileId || '');
+    const animalName = String(profile.animalName || 'Unnamed animal');
+    const animalType = String(profile.animalType || 'Animal');
+    const area = String(profile.area || 'Unknown area');
+    const healthStatus = String(profile.healthStatus || 'Unknown');
+    const healthKey = healthStatus.toLowerCase();
+    const isTreatment = healthKey.includes('treatment') || healthKey.includes('recover');
+    const isAlert = healthKey.includes('injur') || healthKey.includes('sick') || healthKey.includes('attention')
+      || healthKey.includes('weak') || healthKey.includes('old');
+    const healthClass = isTreatment
+      ? 'health-treatment'
+      : isAlert
+        ? 'health-alert'
+        : healthKey.includes('healthy')
+          ? 'health-good'
+          : 'health-unknown';
+    const recentChip = isRecent ? '<span class="record-status-chip">Recent</span>' : '';
+    const imageUrl = String(profile.photoUrl || profile.profileImageUrl || '').trim();
+    const photo = imageUrl
+      ? `<img class="record-result-photo" src="${escapeHtml(imageUrl)}" alt="Photo of ${escapeHtml(animalName)}" loading="lazy" onerror="this.style.display='none'; this.nextElementSibling.hidden=false;">`
+        + `<span class="record-result-photo-placeholder" hidden aria-hidden="true">${escapeHtml(animalName.slice(0, 1).toUpperCase())}</span>`
+      : `<span class="record-result-photo-placeholder" aria-hidden="true">${escapeHtml(animalName.slice(0, 1).toUpperCase())}</span>`;
+    return `
+      <article class="record-result-card">
+        <div class="record-result-photo-wrap">${photo}</div>
+        <div class="record-result-content">
+          <span class="profile-car-id">${escapeHtml(profileId)}</span>
+          <div class="record-result-meta">${recentChip}<span class="record-status-chip ${healthClass}">Health: ${escapeHtml(healthStatus)}</span><span class="record-type-chip">${escapeHtml(animalType)}</span></div>
+          <h4>${escapeHtml(animalName)}</h4>
+          <p>Area: ${escapeHtml(area)}</p>
+        </div>
+        <div class="record-result-actions">
+          <button type="button" class="btn-primary" onclick="openQuickUpdate('${encodeEditValue(profileId)}', '${encodeEditValue(animalName)}', '${encodeEditValue(animalType)}', '${encodeEditValue(area)}', this)">＋ Update</button>
+          <button type="button" class="btn-secondary" onclick="handleSearchById('${encodeEditValue(profileId)}')">Open profile</button>
+        </div>
+      </article>
+    `;
+  }
+
+  function enrichGalleryProfile(profile) {
+    const profileId = String(profile && profile.carProfileId || '').trim().replace(/^'/, '').toLowerCase();
+    const galleryProfile = cachedGalleryProfiles.find(item =>
+      String(item.carProfileId || '').trim().replace(/^'/, '').toLowerCase() === profileId
+    );
+    return galleryProfile ? { ...galleryProfile, ...profile, photoUrl: galleryProfile.photoUrl } : profile;
+  }
+
+  function getRecentRecordIds() {
+    try {
+      const saved = localStorage.getItem('carRecentRecords');
+      if (!saved) return [];
+      const ids = JSON.parse(saved);
+      if (!Array.isArray(ids)) {
+        console.warn('Recent record history is invalid and was ignored.');
+        return [];
+      }
+      return ids.filter(id => typeof id === 'string').slice(0, 5);
+    } catch (error) {
+      console.warn('Recent record history could not be read.', error);
+      return [];
+    }
+  }
+
+  function rememberRecentRecord(profileId) {
+    const cleanId = String(profileId || '').trim();
+    if (!cleanId) return;
+    try {
+      const ids = getRecentRecordIds().filter(id => id !== cleanId);
+      ids.unshift(cleanId);
+      localStorage.setItem('carRecentRecords', JSON.stringify(ids.slice(0, 5)));
+    } catch (error) {
+      console.warn('Recent record history could not be saved.', error);
+    }
+    renderRecentProfiles();
+  }
+
+  function renderRecentProfiles() {
+    const containers = [
+      document.getElementById('homeRecentProfiles'),
+      document.getElementById('recentProfiles')
+    ].filter(Boolean);
+    if (!containers.length) return;
+    const recentIds = getRecentRecordIds();
+    const normalizeId = id => String(id || '').trim().replace(/^'/, '').toLowerCase();
+    const recentProfiles = recentIds
+      .map(id => cachedProfiles.find(profile => normalizeId(profile.carProfileId) === normalizeId(id)))
+      .filter(Boolean);
+    const cards = recentProfiles.length
+      ? recentProfiles.map(profile => renderRecordCard(profile, true)).join('')
+      : '<p class="info-text">No recent records on this browser yet. Find an animal below to get started.</p>';
+    containers.forEach(container => {
+      container.innerHTML = cards;
+    });
+  }
+
+  function clearRecordSearch() {
+    searchRequestId++;
+    const searchInput = document.getElementById('searchInput');
+    const homeInput = document.getElementById('homeSearchInput');
+    if (searchInput) searchInput.value = '';
+    if (homeInput) homeInput.value = '';
+    const results = document.getElementById('searchResults');
+    if (results) results.innerHTML = '';
+    searchInput?.focus();
+  }
+
   function handleSearch() {
-    const query = document.getElementById('searchInput')?.value?.trim();
+    const query = document.getElementById('searchInput')?.value?.trim() || '';
     if (!query) return;
-    handleSearchById(query);
+    const requestId = ++searchRequestId;
+    const container = document.getElementById('searchResults');
+    if (container) container.innerHTML = '<p class="info-text" role="status">Searching records...</p>';
+    showLoading(true);
+    google.script.run
+      .withSuccessHandler(response => {
+        if (requestId !== searchRequestId) return;
+        showLoading(false);
+        if (!response || !response.success) {
+          if (container) container.innerHTML = `<div class="search-empty-state" role="alert"><strong>Search is unavailable.</strong><p>${escapeHtml(response && response.error ? response.error : 'Please try again in a moment.')}</p><button type="button" class="btn-secondary" onclick="handleSearch()">Try again</button></div>`;
+          return;
+        }
+        const profiles = Array.isArray(response.profiles) ? response.profiles.map(enrichGalleryProfile) : [];
+        if (!container) return;
+        if (!profiles.length) {
+          container.innerHTML = `
+            <div class="search-empty-state">
+              <strong>No records matched “${escapeHtml(query)}”.</strong>
+              <p>Try another name, CAR ID, area or landmark, or start a new animal profile.</p>
+              <div class="search-empty-actions">
+                <button type="button" class="btn-secondary" onclick="clearRecordSearch()">Clear filters</button>
+                <button type="button" class="btn-primary" onclick="showPage('create')">Start a profile</button>
+              </div>
+            </div>
+          `;
+          return;
+        }
+        container.innerHTML = `<div class="search-result-heading"><strong>${profiles.length} record${profiles.length === 1 ? '' : 's'} found</strong></div><div class="profile-card-list">${profiles.map(profile => renderRecordCard(profile, false)).join('')}</div>`;
+      })
+      .withFailureHandler(error => {
+        if (requestId !== searchRequestId) return;
+        showLoading(false);
+        if (container) container.innerHTML = `<div class="search-empty-state" role="alert"><strong>Search could not be completed.</strong><p>${escapeHtml(error && error.message ? error.message : 'Please try again in a moment.')}</p><button type="button" class="btn-secondary" onclick="handleSearch()">Try again</button></div>`;
+      })
+      .apiSearchRecords(query);
+  }
+
+  function renderQuickUpdateChoices() {
+    ensureAdditionalEventQuestionnaires();
+    const choices = document.getElementById('quickUpdateChoices');
+    if (!choices) return;
+    choices.replaceChildren();
+    document.querySelectorAll('#eventForm .event-kind-button[data-event-kind]').forEach(eventButton => {
+      const choice = document.createElement('button');
+      choice.type = 'button';
+      choice.className = 'quick-update-choice';
+      choice.dataset.eventType = eventButton.dataset.eventKind;
+      choice.setAttribute('aria-pressed', 'false');
+      choice.textContent = eventButton.textContent.trim();
+      choice.addEventListener('click', () => chooseQuickUpdate(choice));
+      choices.appendChild(choice);
+    });
+  }
+
+  function chooseQuickUpdate(button) {
+    const typeInput = document.getElementById('quickUpdateType');
+    const eventFields = document.getElementById('quickUpdateEventFields');
+    if (!button || !typeInput || !eventFields) return;
+
+    document.querySelectorAll('#quickUpdateChoices .quick-update-choice').forEach(choice => {
+      choice.setAttribute('aria-pressed', String(choice === button));
+    });
+    const feedback = document.getElementById('quickUpdateFeedback');
+    if (feedback) {
+      feedback.textContent = '';
+      feedback.classList.remove('is-error');
+    }
+    const eventType = button.dataset.eventType || '';
+    typeInput.value = eventType;
+    quickUpdateSelectedFiles = [];
+
+    const sourcePanel = Array.from(document.querySelectorAll('#eventForm .event-detail-panel'))
+      .find(panel => panel.dataset.eventPanel === eventType);
+    if (!sourcePanel) {
+      eventFields.replaceChildren();
+      if (feedback) {
+        feedback.classList.add('is-error');
+        feedback.textContent = `The form for "${eventType}" is unavailable. Please choose another event type.`;
+      }
+      return;
+    }
+
+    const panel = sourcePanel.cloneNode(true);
+    panel.style.display = 'block';
+    panel.querySelectorAll('[id]').forEach(element => element.removeAttribute('id'));
+    panel.querySelectorAll('input, select, textarea').forEach(control => {
+      control.disabled = false;
+      if (control.type === 'checkbox' || control.type === 'radio') control.checked = false;
+      else control.value = '';
+      if (control.type === 'file') {
+        control.removeAttribute('onchange');
+        control.addEventListener('change', handleQuickUpdateFileSelect);
+      }
+    });
+    eventFields.replaceChildren(panel);
+    updateConditionalDetailFields();
+    panel.querySelectorAll('input, select, textarea').forEach(control => {
+      if (!control.closest('.conditional-detail-field')) control.disabled = false;
+    });
+    applyEventDateConstraints(eventFields);
+  }
+
+  function handleQuickUpdateFileSelect(event) {
+    const input = event.target;
+    const maxFiles = Number(input.dataset.maxFiles || 5);
+    const files = Array.from(input.files || []);
+    if (files.length > maxFiles) {
+      alert(`Upload a maximum of ${maxFiles} file${maxFiles === 1 ? '' : 's'}.`);
+      input.value = '';
+      quickUpdateSelectedFiles = [];
+      return;
+    }
+    const oversizedFile = files.find(file => file.size > 10 * 1024 * 1024);
+    if (oversizedFile) {
+      alert(`${oversizedFile.name} exceeds the 10 MB limit.`);
+      input.value = '';
+      quickUpdateSelectedFiles = [];
+      return;
+    }
+    quickUpdateSelectedFiles = files;
+    const list = input.parentElement && input.parentElement.querySelector('.file-list');
+    if (list) {
+      list.replaceChildren(...files.map(file => {
+        const item = document.createElement('div');
+        item.textContent = `Attached: ${file.name}`;
+        return item;
+      }));
+    }
+  }
+
+  function readQuickUpdateMediaFiles() {
+    return Promise.all(quickUpdateSelectedFiles.map(file => new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve({
+        filename: file.name,
+        mimeType: file.type,
+        base64Data: reader.result,
+        visibility: 'Restricted',
+        source: 'Self-reported'
+      });
+      reader.onerror = () => reject(new Error(`Unable to read ${file.name}. Please select the file again.`));
+      reader.readAsDataURL(file);
+    })));
+  }
+
+  function openQuickUpdate(encodedProfileId, encodedName, encodedType, encodedArea, opener) {
+    const dialog = document.getElementById('quickUpdateDialog');
+    if (!dialog) return;
+    quickUpdateOpener = opener || document.activeElement;
+    const profileId = decodeEditValue(encodedProfileId);
+    const animalName = decodeEditValue(encodedName);
+    const animalType = decodeEditValue(encodedType);
+    const area = decodeEditValue(encodedArea);
+    const form = document.getElementById('quickUpdateForm');
+    if (form) form.reset();
+    quickUpdateSelectedFiles = [];
+    renderQuickUpdateChoices();
+    quickUpdateRequestId++;
+    quickUpdateSubmitting = false;
+    document.getElementById('quickUpdateProfileId').value = profileId;
+    document.getElementById('quickUpdateType').value = '';
+    document.getElementById('quickUpdateAnimal').textContent = `${animalName} · ${animalType} · ${area}`;
+    document.getElementById('quickUpdateFeedback').textContent = '';
+    document.getElementById('quickUpdateFeedback').classList.remove('is-error');
+    document.getElementById('quickUpdateSuccessActions').hidden = true;
+    document.getElementById('quickUpdateSubmit').hidden = false;
+    document.getElementById('quickUpdateSubmit').disabled = false;
+    const statusRequestId = ++quickUpdateStatusRequestId;
+    const statusProfileId = profileId;
+    const now = new Date();
+    now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+    document.getElementById('quickUpdateDate').value = now.toISOString().slice(0, 10);
+    const firstChoice = document.querySelector('#quickUpdateChoices .quick-update-choice');
+    if (firstChoice) chooseQuickUpdate(firstChoice);
+    updateQuickUpdateSterilizationAvailability({ checked: false, error: false, sterilized: false });
+    document.getElementById('quickUpdateFeedback').textContent = 'Checking this animal\'s sterilization status...';
+    rememberRecentRecord(profileId);
+    if (document.documentElement.classList.contains('mobile-device')) {
+      activeNavigationPage = 'update';
+      document.querySelectorAll('.nav-links [data-page], .bottom-nav [data-page]').forEach(button => {
+        const isActive = button.dataset.page === activeNavigationPage;
+        button.classList.toggle('active', isActive);
+        if (isActive) button.setAttribute('aria-current', 'page');
+        else button.removeAttribute('aria-current');
+      });
+    }
+    if (!dialog.open) dialog.showModal();
+    firstChoice?.focus();
+    if (profileId) {
+      loadAnimalSterilizationStatus(profileId, status => {
+        if (statusRequestId !== quickUpdateStatusRequestId
+          || document.getElementById('quickUpdateProfileId')?.value !== statusProfileId) return;
+        updateQuickUpdateSterilizationAvailability(status);
+      });
+    }
+  }
+
+  function closeQuickUpdate() {
+    const dialog = document.getElementById('quickUpdateDialog');
+    if (dialog && dialog.open) {
+      quickUpdateRequestId++;
+      quickUpdateStatusRequestId++;
+      quickUpdateSubmitting = false;
+      dialog.close();
+    }
+  }
+
+  function viewQuickUpdatedProfile() {
+    const profileId = document.getElementById('quickUpdateProfileId')?.value || '';
+    quickUpdateOpener = null;
+    closeQuickUpdate();
+    handleSearchById(profileId, 'Update submitted for administrator review.');
+  }
+
+  function submitQuickUpdate(event) {
+    event.preventDefault();
+    if (quickUpdateSubmitting) return;
+    const profileId = document.getElementById('quickUpdateProfileId').value.trim();
+    const eventType = document.getElementById('quickUpdateType').value.trim();
+    const eventDate = document.getElementById('quickUpdateDate').value;
+    const feedback = document.getElementById('quickUpdateFeedback');
+    if (!eventType) {
+      feedback.textContent = 'Choose an update type before submitting.';
+      feedback.classList.add('is-error');
+      document.querySelector('#quickUpdateChoices .quick-update-choice')?.focus();
+      return;
+    }
+    if (!profileId || !eventDate) {
+      feedback.textContent = 'Choose a record and complete the date of the event.';
+      feedback.classList.add('is-error');
+      return;
+    }
+
+    const submitButton = document.getElementById('quickUpdateSubmit');
+    const eventPanel = document.querySelector('#quickUpdateEventFields .event-detail-panel');
+    if (!eventPanel) {
+      feedback.textContent = `The full form for "${eventType}" could not be loaded. Choose the event type again.`;
+      feedback.classList.add('is-error');
+      return;
+    }
+    const eventSlug = eventType.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    const formFields = {};
+    eventPanel.querySelectorAll('input, select, textarea').forEach(control => {
+      if (!control.name || control.disabled || control.type === 'file') return;
+      let key = control.name;
+      if (key.indexOf(`detail-${eventSlug}-`) === 0) {
+        key = key.slice(`detail-${eventSlug}-`.length);
+      } else {
+        const genericPrefix = [
+          ['genericDateOfEvent-', 'dateofevent'],
+          ['genericCategory-', 'eventcategory'],
+          ['genericOrganisation-', 'organisationorperson'],
+          ['genericDescription-', 'eventdescription'],
+          ['genericOutcome-', 'outcomecurrentstatus'],
+          ['genericAdditional-', 'additionaldetails']
+        ].find(([prefix]) => key.indexOf(prefix) === 0);
+        if (genericPrefix) key = genericPrefix[1];
+      }
+      key = normalizeEditFieldKey(key);
+      if (control.type === 'checkbox' || control.type === 'radio') {
+        if (!control.checked) return;
+        formFields[key] = [formFields[key], control.value].filter(Boolean).join(', ');
+      } else if (control.value.trim()) {
+        formFields[key] = control.value.trim();
+      }
+    });
+    const getField = (...keys) => {
+      const key = keys.map(normalizeEditFieldKey).find(candidate => formFields[candidate]);
+      return key ? formFields[key] : '';
+    };
+    const eventCategory = getField(
+      'eventcategory', 'preventivecaretype', 'medicaltreatmentreason', 'sterilizationprocedureactions',
+      'reason_for_rescue', 'reason_for_relocation', 'type_of_cruelty_abuse', 'return_release_type',
+      'bite_severity', 'reason_for_foster_care', 'reason_for_pickup', 'type_of_conflict',
+      'suspected_cause_of_death', 'type_of_event', 'rescue_status', 'current_status'
+    );
+    const eventDescription = getField('eventdescription', 'medicaltreatmentgiven') ||
+      `${eventType}${eventCategory ? ` - ${eventCategory}` : ' update submitted'}`;
+    const requiredFields = eventType === 'Vaccination or Preventive Care'
+      ? [
+        ['vaccinationhealthcondition', '[name="vaccinationHealthCondition"]', 'Select the animal’s current health condition.'],
+        ['vaccinationbehaviour', '[name="vaccinationBehaviour"]', 'Select the animal’s behaviour.'],
+        ['preventivecaretype', '[name="preventiveCareType"]', 'Select the type of preventive care.'],
+        ['preventivecaregivenby', '[name="preventiveCareGivenBy"]', 'Enter who provided or administered the care.']
+      ]
+      : [];
+    const missingRequiredField = requiredFields.find(([key]) => !formFields[key]);
+    if (missingRequiredField) {
+      feedback.textContent = missingRequiredField[2];
+      feedback.classList.add('is-error');
+      eventPanel.querySelector(missingRequiredField[1])?.focus();
+      return;
+    }
+    const eventPayload = {
+      eventType,
+      eventCategory: eventCategory || eventType,
+      dateOfEvent: eventDate,
+      dateReported: getField('date_reported') || eventDate,
+      eventDescription,
+      organisationOrPerson: getField(
+        'organisationorperson', 'preventivecaregivenby', 'medicaltreatmentprovidedby',
+        'sterilizationperformedby', 'rescue_carried_out_by', 'contact_person',
+        'organisation_or_person_responsible', 'returned_released_by', 'picked_up_by', 'reported_by'
+      ),
+      area: getField('area_locality', 'area'),
+      healthCondition: getField(
+        'current_health_condition', 'current_health_condition_before_death',
+        'vaccinationhealthcondition', 'medicaltreatmenthealthcondition', 'sterilizationhealthcondition'
+      ),
+      behaviour: getField('behaviour', 'vaccinationbehaviour', 'medicaltreatmentbehaviour', 'sterilizationbehaviour'),
+      outcomeCurrentStatus: getField('outcome_current_status', 'rescue_status', 'current_status', 'conflict_resolved'),
+      additionalDetails: getField('additional_details', 'vaccinationadditionaldetails', 'medicaltreatmentadditionaldetails', 'sterilizationadditionaldetails'),
+      source: 'Self-reported',
+      verificationStatus: 'Unverified',
+      visibility: 'Restricted',
+      formFields
+    };
+    quickUpdateSubmitting = true;
+    const requestId = ++quickUpdateRequestId;
+    feedback.classList.remove('is-error');
+    feedback.textContent = 'Submitting your update for review...';
+    submitButton.disabled = true;
+    submitButton.textContent = 'Submitting...';
+    readQuickUpdateMediaFiles().then(media => {
+      if (requestId !== quickUpdateRequestId) return;
+      google.script.run
+        .withSuccessHandler(response => {
+          if (requestId !== quickUpdateRequestId) return;
+          quickUpdateSubmitting = false;
+          if (!response || !response.success) {
+            feedback.classList.add('is-error');
+            feedback.textContent = response && response.error ? response.error : 'The update could not be saved. Please try again.';
+            submitButton.disabled = false;
+            submitButton.textContent = 'Submit for review';
+            return;
+          }
+          feedback.classList.remove('is-error');
+          feedback.textContent = 'Update submitted. It remains unverified until reviewed by an administrator.';
+          submitButton.hidden = true;
+          document.getElementById('quickUpdateSuccessActions').hidden = false;
+          quickUpdateSelectedFiles = [];
+          rememberRecentRecord(profileId);
+          document.querySelector('#quickUpdateSuccessActions button')?.focus();
+        })
+        .withFailureHandler(error => {
+          if (requestId !== quickUpdateRequestId) return;
+          quickUpdateSubmitting = false;
+          feedback.classList.add('is-error');
+          feedback.textContent = `The update could not be saved: ${error && error.message ? error.message : 'Please try again.'}`;
+          submitButton.disabled = false;
+          submitButton.textContent = 'Submit for review';
+        })
+        .apiSaveEvent({ carProfileId: profileId, event: eventPayload, media });
+    }).catch(error => {
+      if (requestId !== quickUpdateRequestId) return;
+      quickUpdateSubmitting = false;
+      feedback.classList.add('is-error');
+      feedback.textContent = error.message || 'The selected files could not be prepared. Please try again.';
+      submitButton.disabled = false;
+      submitButton.textContent = 'Submit for review';
+    });
   }
 
   function handleSearchById(carProfileId, bannerMessage = '') {
+    const query = String(carProfileId || '').trim();
+    if (!query) return;
+
     showLoading(true);
-    google.script.run
-      .withSuccessHandler((response) => {
-        showLoading(false);
-        if (response && response.success && response.found) {
-          try {
-            renderProfileDisplay(response.profile, bannerMessage);
-            showPage('profile');
-            loadProfileEvents(response.profile.animal.carProfileId);
-          } catch (error) {
-            alert('Could not display this animal profile: ' + error.message);
-          }
-        } else {
-          google.script.run
-            .withSuccessHandler((searchRes) => {
-              if (searchRes && searchRes.success && searchRes.found && searchRes.profiles.length > 0) {
-                if (searchRes.profiles.length === 1) {
-                  handleSearchById(searchRes.profiles[0].carProfileId);
-                } else {
+
+    const searchByProfileId = (profileId, allowTextSearch = true) => {
+      google.script.run
+        .withSuccessHandler((response) => {
+          if (response && response.success && response.found) {
+            try {
+              rememberRecentRecord(response.profile.animal.carProfileId);
+              renderProfileDisplay(response.profile, bannerMessage);
+              showPage('profile');
+              loadProfileEvents(response.profile.animal.carProfileId);
+              showLoading(false);
+            } catch (error) {
+              showLoading(false);
+              alert('Could not display this animal profile: ' + error.message);
+            }
+          } else if (!allowTextSearch) {
+            showLoading(false);
+            alert('No animal profile found matching: ' + query);
+          } else {
+            google.script.run
+              .withSuccessHandler((searchRes) => {
+                const profiles = searchRes && searchRes.success && searchRes.found
+                  ? searchRes.profiles || []
+                  : [];
+                if (profiles.length === 1) {
+                  searchByProfileId(profiles[0].carProfileId, false);
+                } else if (profiles.length > 1) {
                   const container = document.getElementById('searchResults');
                   if (container) {
-                    let html = `<h3>Search Results for "${carProfileId}"</h3><div class="match-card-grid">`;
-                    searchRes.profiles.forEach(p => {
+                    let html = `<h3>Search Results for "${query}"</h3><div class="match-card-grid">`;
+                    profiles.forEach(p => {
                       html += `
                         <div class="match-card" style="cursor:pointer;" onclick="handleSearchById('${p.carProfileId}')">
                           <span class="profile-car-id">${p.carProfileId}</span>
@@ -1590,19 +2749,27 @@
                     container.innerHTML = html;
                     showPage('search');
                   }
+                  showLoading(false);
+                } else {
+                  showLoading(false);
+                  alert('No animal profile found matching: ' + query);
                 }
-              } else {
-                alert('No animal profile found matching: ' + carProfileId);
-              }
-            })
-            .apiSearchRecords(carProfileId);
-        }
-      })
-      .withFailureHandler((err) => {
-        showLoading(false);
-        alert('Search Error: ' + err.message);
-      })
-      .apiSearchProfile(carProfileId, isAdmin, adminToken);
+              })
+              .withFailureHandler((err) => {
+                showLoading(false);
+                alert('Search Error: ' + err.message);
+              })
+              .apiSearchRecords(query);
+          }
+        })
+        .withFailureHandler((err) => {
+          showLoading(false);
+          alert('Search Error: ' + err.message);
+        })
+        .apiSearchProfile(profileId, isAdmin, adminToken);
+    };
+
+    searchByProfileId(query);
   }
 
   function escapeHtml(value) {
@@ -1634,6 +2801,11 @@
       return;
     }
     const control = controls[0];
+    if (control.type === 'tel') {
+      setInternationalPhoneInputValue(control, normalizedValue);
+      control.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
     if (control.type === 'date' && normalizedValue) {
       const isoDate = normalizedValue.match(/^\d{4}-\d{2}-\d{2}/);
       if (isoDate) normalizedValue = isoDate[0];
@@ -2046,6 +3218,85 @@
     }
   }
 
+  function renderProfileMediaGallery(profile) {
+    const media = Array.isArray(profile.media) ? profile.media : [];
+    const items = media
+      .filter(item => item && item.driveFileURL)
+      .map(item => ({
+        url: item.driveFileURL,
+        name: item.fileName || item.mediaType || 'Animal media',
+        type: String(item.mediaType || '').toLowerCase()
+      }));
+    const profileImage = String(profile.profileImageUrl || '').trim();
+    if (profileImage && !items.some(item => item.url === profileImage)) {
+      items.unshift({ url: profileImage, name: 'Animal profile photo', type: 'photo' });
+    }
+
+    const tiles = items.map(item => {
+      const url = escapeHtml(item.url);
+      const name = escapeHtml(item.name);
+      const extension = item.name.split('.').pop().toLowerCase();
+      const isImage = item.type.includes('photo') || item.type.includes('image') || /\.(png|jpe?g|gif|webp|bmp|svg)$/.test(extension);
+      const isVideo = item.type.includes('video') || /\.(mp4|webm|mov|m4v)$/.test(extension);
+
+      if (isImage) {
+        return `<button type="button" class="profile-media-tile profile-media-image" aria-label="View ${name}" onclick="openProfileMediaViewer(this)">
+          <img src="${url}" alt="${name}" loading="lazy">
+          <span>${name}</span>
+        </button>`;
+      }
+
+      return `<a class="profile-media-tile profile-media-file" href="${url}" target="_blank" rel="noopener noreferrer">
+        <span class="profile-media-file-icon" aria-hidden="true">${isVideo ? '▶' : '↗'}</span>
+        <span>${name}</span>
+        <small>${isVideo ? 'Open video' : 'Open document'}</small>
+      </a>`;
+    }).join('');
+
+    const restrictedNote = !isAdmin && profile.hasDocuments
+      ? '<p class="profile-media-note">Some submitted media is restricted to administrators.</p>'
+      : '';
+    const emptyMessage = items.length
+      ? ''
+      : '<p class="profile-media-empty">No photos or media are available for this animal yet.</p>';
+
+    return `<section class="profile-media-section" aria-labelledby="profileMediaTitle">
+      <div class="profile-media-heading">
+        <div>
+          <p class="home-eyebrow">Animal record</p>
+          <h3 id="profileMediaTitle">Photos &amp; media</h3>
+        </div>
+        <span class="profile-media-count">${items.length} item${items.length === 1 ? '' : 's'}</span>
+      </div>
+      ${restrictedNote}
+      ${emptyMessage}
+      ${tiles ? `<div class="profile-media-grid">${tiles}</div>` : ''}
+    </section>`;
+  }
+
+  let profileMediaViewerTrigger = null;
+
+  function openProfileMediaViewer(button) {
+    const image = button && button.querySelector('img');
+    const viewer = document.getElementById('profileMediaViewer');
+    const content = document.getElementById('profileMediaViewerContent');
+    if (!image || !viewer || !content) return;
+    profileMediaViewerTrigger = button;
+    content.innerHTML = `<img src="${escapeHtml(image.src)}" alt="${escapeHtml(image.alt)}">`;
+    viewer.hidden = false;
+    viewer.querySelector('.media-viewer-close')?.focus();
+  }
+
+  function closeProfileMediaViewer(event) {
+    if (event && event.target !== event.currentTarget) return;
+    const viewer = document.getElementById('profileMediaViewer');
+    const content = document.getElementById('profileMediaViewerContent');
+    if (viewer) viewer.hidden = true;
+    if (content) content.textContent = '';
+    if (profileMediaViewerTrigger) profileMediaViewerTrigger.focus();
+    profileMediaViewerTrigger = null;
+  }
+
   function renderProfileDisplay(profile, bannerMessage = '') {
     const display = document.getElementById('profileDisplay');
     if (!display || !profile) return;
@@ -2054,7 +3305,6 @@
     const l = profile.location || {};
     const b = profile.baselineStatus || {};
     const events = profile.events || [];
-    const media = profile.media || [];
     const profileImage = profile.profileImageUrl || '';
 
     let bannerHtml = '';
@@ -2066,15 +3316,7 @@
       `;
     }
 
-    let mediaHtml = '';
-    if (!isAdmin && profile.hasDocuments) {
-      mediaHtml = '<button type="button" class="btn-secondary" onclick="alert(\'No access. Submitted documents can only be viewed by an administrator.\')">Submitted documents (Admin access required)</button>';
-    } else media.forEach(m => {
-      if (m.driveFileURL) {
-        const directUrl = getDirectDriveImageUrl(m.driveFileURL);
-        mediaHtml += `<a href="${m.driveFileURL}" target="_blank"><img src="${directUrl}" class="media-thumb" title="${m.fileName || 'Media'}" /></a>`;
-      }
-    });
+    const mediaGalleryHtml = renderProfileMediaGallery(profile);
 
     const profileImageHtml = profileImage
       ? `<img class="summary-photo" src="${profileImage}" alt="Photo of ${escapeHtml(a.animalName || 'animal')}" onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';"><div class="gallery-card-placeholder" style="display:none;">${escapeHtml((a.animalName || '?').slice(0, 1).toUpperCase())}</div>`
@@ -2154,6 +3396,8 @@
         </div>
       </div>
 
+      ${mediaGalleryHtml}
+
       <!-- Collapsible Full Details & Timeline Section -->
       <div id="profileFullDetailsSection" style="display:none;">
         <div class="detail-grid">
@@ -2164,7 +3408,6 @@
           <div class="detail-card"><div class="detail-card-title">Caregiver Status</div><div class="detail-card-value">${a.caregiverAnswer || 'Unknown'} ${a.caregiverType ? '(' + a.caregiverType + ')' : ''}</div></div>
           <div class="detail-card"><div class="detail-card-title">Seen Regularly</div><div class="detail-card-value">${l.seenRegularly || 'Unknown'}</div></div>
         </div>
-        ${mediaHtml ? `<div class="media-gallery" style="margin-top:20px;"><h4>Documents & Photos</h4>${mediaHtml}</div>` : ''}
         <div class="timeline" style="margin-top:28px;">
           <h3 class="timeline-title">Complete Event & Care Timeline</h3>
           <div id="profileEventHistory"><p class="info-text">Loading event history...</p></div>
@@ -2182,42 +3425,37 @@
     showLoading(false);
   }
 
-  function loadSearchStats() {
-    google.script.run
-      .withSuccessHandler((res) => {
-        if (!res || !res.success) return;
-        const row = document.getElementById('statsDisplay');
-        if (row) {
-          row.innerHTML = `
-            <div class="stat-card"><div class="stat-number">${res.animalsCount}</div><div class="stat-label">Animals Profiled</div></div>
-            <div class="stat-card"><div class="stat-number">${res.eventsCount}</div><div class="stat-label">Events Logged</div></div>
-            <div class="stat-card"><div class="stat-number">${res.areasCount}</div><div class="stat-label">Areas Covered</div></div>
-            <div class="stat-card"><div class="stat-number">${res.percentLinked}%</div><div class="stat-label">With Photo Evidence</div></div>
-          `;
-        }
-      })
-      .apiGetSearchStats();
-  }
-
   function loadProfiles() {
     google.script.run
       .withSuccessHandler((res) => {
-        if (!res || !res.success) return;
+        if (!res || !res.success) {
+          const browseContainer = document.getElementById('browseProfiles');
+          if (browseContainer) browseContainer.innerHTML = '<p class="form-message error">Animal records could not be loaded. Please try again.</p>';
+          document.querySelectorAll('#recentProfiles, #homeRecentProfiles').forEach(container => {
+            container.innerHTML = '<p class="info-text">Recent records could not be loaded. Please try searching for a record.</p>';
+          });
+          return;
+        }
+        cachedGalleryProfiles = Array.isArray(res.profiles) ? res.profiles : [];
+        cachedProfiles = cachedGalleryProfiles.map(profile => ({
+          ...profile,
+          healthStatus: profile.currentStatus || 'Unknown'
+        }));
         const container = document.getElementById('browseProfiles');
-        if (!container) return;
-        let html = '';
-        res.profiles.forEach(p => {
-          html += `
-            <div class="detail-card" style="cursor:pointer;" onclick="document.getElementById('searchInput').value='${p.carProfileId}'; handleSearch();">
-              <span class="profile-car-id">${p.carProfileId}</span>
-              <h4>${p.animalName} (${p.animalType})</h4>
-              <p class="info-text">Locality: ${p.area || 'Unknown'}</p>
-            </div>
-          `;
-        });
-        container.innerHTML = html;
+        if (container) {
+          container.innerHTML = cachedProfiles.map(profile => renderRecordCard(profile, false)).join('')
+            || '<p class="info-text">No animal records are available yet.</p>';
+        }
+        renderRecentProfiles();
       })
-      .apiListProfiles();
+      .withFailureHandler((err) => {
+        const browseContainer = document.getElementById('browseProfiles');
+        if (browseContainer) browseContainer.innerHTML = `<p class="form-message error">Animal records could not be loaded: ${escapeHtml(err && err.message ? err.message : 'Please try again.')}</p>`;
+        document.querySelectorAll('#recentProfiles, #homeRecentProfiles').forEach(container => {
+          container.innerHTML = `<p class="form-message error">Recent records could not be loaded: ${escapeHtml(err && err.message ? err.message : 'Please try again.')}</p>`;
+        });
+      })
+      .apiGetGalleryProfiles({});
   }
 
   // --- 9. Admin Verification & Management Portal (W3.6 & W3.7) -----------------
@@ -2702,7 +3940,6 @@
   }
 
   window.loadAdminHolds = loadAdminHolds;
-  window.scrollMainNavigation = scrollMainNavigation;
   window.viewHoldComparison = viewHoldComparison;
   window.closeHoldComparisonModal = closeHoldComparisonModal;
   window.resolveHold = resolveHold;
@@ -2751,6 +3988,20 @@
   function resetCreateForm() {
     const form = document.getElementById('profileForm');
     if (form) form.reset();
+    if (document.body.classList.contains('mobile-create-wizard-active')) {
+      mobileCreateDuplicateCheckComplete = false;
+      mobileCreateWizardStage = 1;
+      document.body.classList.remove('mobile-create-complete');
+      const formSection = document.getElementById('fullProfileFormSection');
+      if (formSection) formSection.style.display = 'block';
+      const results = document.getElementById('searchBeforeCreateResults');
+      if (results) {
+        results.innerHTML = '';
+        results.style.display = 'none';
+      }
+      closeMobileCreateMatchPanel();
+      updateMobileCreateStage(1);
+    }
   }
 
   function resetEventForm(carProfileId) {
@@ -2774,10 +4025,23 @@
 
   // --- 12. App Initialization --------------------------------------------------
   function initApp() {
+    initMobileChoiceGroups();
+    initializePhoneInputs(document);
+    syncMobileHomePresentation();
     ensureAdditionalEventQuestionnaires();
     updateAdminNavigation();
+    loadProfiles();
     const adminLoginForm = document.getElementById('adminLoginForm');
     if (adminLoginForm) adminLoginForm.addEventListener('submit', handleAdminLogin);
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && document.getElementById('quickUpdateDialog')?.open) {
+        closeQuickUpdate();
+        return;
+      }
+      if (event.key === 'Escape' && !document.getElementById('profileMediaViewer')?.hidden) {
+        closeProfileMediaViewer();
+      }
+    });
     switchEventTab('Vaccination or Preventive Care');
 
     // Profile and event forms use their inline onsubmit handlers.
@@ -2793,7 +4057,7 @@
 
   /**
    * loadDashboard()
-   * Calls apiGetDashboardStats() and renders all stat cards, species chips,
+   * Calls apiGetDashboardStats(adminToken) and renders all stat cards, species chips,
    * and recent events table. Invoked automatically by showPage('dashboard').
    */
   function loadDashboard() {
@@ -2825,7 +4089,7 @@
           container.innerHTML = '<div class="dash-empty-state">Server error loading dashboard: ' + escapeHtml(err.message || String(err)) + '</div>';
         }
       })
-      .apiGetDashboardStats();
+      .apiGetDashboardStats(adminToken);
   }
 
   /**
@@ -3075,6 +4339,9 @@
               </span>
               <span class="gallery-event-count-pill">${eventCount} event${eventCount === 1 ? '' : 's'}</span>
             </div>
+            <button type="button" class="gallery-add-event" onclick="event.stopPropagation(); openAddEventForm('${encodeEditValue(p.carProfileId)}')">
+              + Add event
+            </button>
           </div>
         </div>
       `;
@@ -3091,6 +4358,17 @@
     const carProfileId = decodeEditValue(encodedCarProfileId);
     if (!carProfileId) return;
     handleSearchById(String(carProfileId).trim());
+  }
+
+  const quickUpdateDialogElement = document.getElementById('quickUpdateDialog');
+  if (quickUpdateDialogElement) {
+    quickUpdateDialogElement.addEventListener('click', event => {
+      if (event.target === quickUpdateDialogElement) closeQuickUpdate();
+    });
+    quickUpdateDialogElement.addEventListener('close', () => {
+      if (quickUpdateOpener && quickUpdateOpener.isConnected) quickUpdateOpener.focus();
+      quickUpdateOpener = null;
+    });
   }
 
 </script>

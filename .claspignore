@@ -1,0 +1,20 @@
+# .claspignore — files excluded from `clasp push` (not deployed to GAS)
+# Syntax mirrors .gitignore. Paths are relative to the clasp rootDir.
+
+# Test suite — kept in source control as a regression guard, never deployed.
+src/Tests.js
+
+# Editor and OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Node artefacts (if npm is ever used locally)
+node_modules/
+
+# Docs and planning files (local only)
+*.md
+*.pdf
+*.txt
+*.log

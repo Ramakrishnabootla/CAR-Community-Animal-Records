@@ -48,7 +48,9 @@ function sendEmailConfirmation(contributorName, emailAddress, animalName, carPro
       </div>
     `;
 
-    GmailApp.sendEmail(emailAddress, subject, '', {
+    MailApp.sendEmail({
+      to: emailAddress,
+      subject: subject,
       htmlBody: body,
       name: 'Community Animal Records (CAR)'
     });
